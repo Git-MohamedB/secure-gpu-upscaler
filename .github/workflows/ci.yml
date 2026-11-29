@@ -28,7 +28,7 @@ jobs:
           pytest tests/test_pipeline.py -k "test_reject_oversized_file or test_reject_oversized_dimensions" -v
           pytest tests/test_api_cpu.py tests/test_download_weights.py -v
       - name: Trivy filesystem security scan
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'

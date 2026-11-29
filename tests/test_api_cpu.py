@@ -89,6 +89,22 @@ def test_upscale_returns_4x_and_request_id_headers(cpu_client):
     assert len(r_gen.headers["X-Request-ID"]) == 12
 
 
+def test_upscale_sanitizes_invalid_request_id(cpu_client):
+    client, _ = cpu_client
+    payload = _png_bytes(16, 16)
+
+    for bad_id in ("bad id with spaces", "a" * 65, "../etc/passwd"):
+        r = client.post(
+            "/api/v1/upscale",
+            headers={"X-Request-ID": bad_id},
+            files={"file": ("sample.png", payload, "image/png")},
+        )
+        assert r.status_code == 200
+        returned = r.headers["X-Request-ID"]
+        assert returned != bad_id
+        assert len(returned) == 12
+
+
 def test_upscale_rejects_fake_png_magic_bytes(cpu_client):
     client, _ = cpu_client
     r = client.post(

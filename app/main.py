@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -21,6 +22,14 @@ from app.security import MAX_FILE_SIZE, validate_image_upload
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = os.getenv("MODEL_PATH", str(ROOT / "weights" / "RealESRGAN_x4plus_anime_6B.pth"))
 TILE_SIZE = 512
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _resolve_request_id(raw_value: str | None) -> str:
+    """Valide l'identifiant de requête client ou génère un identifiant sûr."""
+    if raw_value and _REQUEST_ID_RE.fullmatch(raw_value):
+        return raw_value
+    return uuid.uuid4().hex[:12]
 
 _EXTRA_FIELDS = (
     "event",
@@ -94,7 +103,7 @@ def _run_inference(engine: UpscaleEngine, lock: threading.Lock, bgr):
 
 @app.post("/api/v1/upscale")
 async def upscale(request: Request, file: UploadFile = File(...)):
-    req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    req_id = _resolve_request_id(request.headers.get("X-Request-ID"))
 
     # Lecture bornée : jamais plus de MAX_FILE_SIZE + 1 octets en mémoire
     data = await file.read(MAX_FILE_SIZE + 1)
