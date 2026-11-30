@@ -18,6 +18,7 @@ from fastapi.concurrency import run_in_threadpool
 from app.engine import UpscaleEngine
 from app.metrics import compute_ssim
 from app.security import MAX_FILE_SIZE, validate_image_upload
+from app.telemetry import TelemetryRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = os.getenv("MODEL_PATH", str(ROOT / "weights" / "RealESRGAN_x4plus_anime_6B.pth"))
@@ -77,6 +78,7 @@ async def lifespan(app: FastAPI):
     # Chargement unique du modèle en VRAM
     app.state.engine = UpscaleEngine(MODEL_PATH, device="cuda", half=True)
     app.state.gpu_lock = threading.Lock()  # une seule inférence GPU à la fois
+    app.state.telemetry = TelemetryRegistry()
     logger.info("Modèle chargé en VRAM", extra={"event": "model_loaded"})
     yield
     del app.state.engine
@@ -104,10 +106,15 @@ def _run_inference(engine: UpscaleEngine, lock: threading.Lock, bgr):
 @app.post("/api/v1/upscale")
 async def upscale(request: Request, file: UploadFile = File(...)):
     req_id = _resolve_request_id(request.headers.get("X-Request-ID"))
+    telemetry: TelemetryRegistry = request.app.state.telemetry
 
     # Lecture bornée : jamais plus de MAX_FILE_SIZE + 1 octets en mémoire
     data = await file.read(MAX_FILE_SIZE + 1)
-    bgr = validate_image_upload(data)
+    try:
+        bgr = validate_image_upload(data)
+    except HTTPException as exc:
+        telemetry.record_status(exc.status_code)
+        raise
 
     engine = request.app.state.engine
     try:
@@ -116,12 +123,16 @@ async def upscale(request: Request, file: UploadFile = File(...)):
         )
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
+        telemetry.record_oom()
         logger.error("Dépassement mémoire VRAM lors de l'inférence", extra={"event": "gpu_oom", "request_id": req_id})
         raise HTTPException(status_code=503, detail="VRAM insuffisante, réessayer plus tard.")
 
     ok, png = cv2.imencode(".png", cv2.cvtColor(result_rgb, cv2.COLOR_RGB2BGR))
     if not ok:
+        telemetry.record_status(500)
         raise HTTPException(status_code=500, detail="Échec de l'encodage de la sortie.")
+
+    telemetry.record_inference(elapsed_ms, peak_mb, ssim)
 
     logger.info(
         "Inférence terminée",
@@ -157,4 +168,13 @@ async def health():
         "gpu_name": torch.cuda.get_device_name(0),
         "vram_free_mb": round(free_bytes / (1024 ** 2), 1),
     }
+
+
+@app.get("/metrics")
+async def prometheus_metrics(request: Request):
+    telemetry: TelemetryRegistry = request.app.state.telemetry
+    return Response(
+        content=telemetry.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 

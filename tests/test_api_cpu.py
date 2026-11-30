@@ -134,3 +134,34 @@ def test_upscale_returns_503_and_clears_cache_on_oom(cpu_client):
     )
     assert r.status_code == 503
     assert empty_cache_mock.call_count >= 1
+
+
+def test_metrics_endpoint_tracks_requests_and_oom(cpu_client):
+    client, _ = cpu_client
+
+    # 1 successful upscale + 1 rejected 415 + 1 OOM 503
+    assert client.post(
+        "/api/v1/upscale",
+        files={"file": ("sample.png", _png_bytes(16, 16), "image/png")},
+    ).status_code == 200
+    assert client.post(
+        "/api/v1/upscale",
+        files={"file": ("fake.png", b"invalid-header", "image/png")},
+    ).status_code == 415
+
+    main_mod.app.state.engine.raise_oom = True
+    assert client.post(
+        "/api/v1/upscale",
+        files={"file": ("sample.png", _png_bytes(16, 16), "image/png")},
+    ).status_code == 503
+
+    m = client.get("/metrics")
+    assert m.status_code == 200
+    assert "text/plain" in m.headers["content-type"]
+    body = m.text
+    assert 'upscaler_requests_total{status="200"} 1' in body
+    assert 'upscaler_requests_total{status="415"} 1' in body
+    assert 'upscaler_requests_total{status="503"} 1' in body
+    assert "upscaler_gpu_oom_total 1" in body
+    assert "upscaler_inference_duration_ms_count 1" in body
+    assert "upscaler_last_vram_peak_mb 128.00" in body
