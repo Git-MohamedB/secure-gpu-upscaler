@@ -1,4 +1,5 @@
 """Tests d'integration API FastAPI executes sur CPU avec mock CUDA/moteur."""
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -165,3 +166,21 @@ def test_metrics_endpoint_tracks_requests_and_oom(cpu_client):
     assert "upscaler_gpu_oom_total 1" in body
     assert "upscaler_inference_duration_ms_count 1" in body
     assert "upscaler_last_vram_peak_mb 128.00" in body
+
+
+def test_upscale_rejects_with_503_when_admission_queue_full(cpu_client, monkeypatch):
+    client, _ = cpu_client
+    monkeypatch.setattr(main_mod, "ADMISSION_TIMEOUT_S", 0.01)
+    # Remplace le semaphore par un semaphore deja sature (0 slot libre)
+    main_mod.app.state.admission_sem = asyncio.Semaphore(0)
+
+    r = client.post(
+        "/api/v1/upscale",
+        files={"file": ("sample.png", _png_bytes(16, 16), "image/png")},
+    )
+    assert r.status_code == 503
+
+    m = client.get("/metrics")
+    assert m.status_code == 200
+    assert "upscaler_overload_rejections_total 1" in m.text
+    assert 'upscaler_requests_total{status="503"} 1' in m.text

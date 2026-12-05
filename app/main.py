@@ -1,4 +1,5 @@
 """API FastAPI : Secure GPU Upscaler."""
+import asyncio
 import json
 import logging
 import os
@@ -23,6 +24,8 @@ from app.telemetry import TelemetryRegistry
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = os.getenv("MODEL_PATH", str(ROOT / "weights" / "RealESRGAN_x4plus_anime_6B.pth"))
 TILE_SIZE = 512
+MAX_CONCURRENT_REQUESTS = max(1, int(os.getenv("MAX_CONCURRENT_REQUESTS", "4")))
+ADMISSION_TIMEOUT_S = max(0.0, float(os.getenv("ADMISSION_TIMEOUT_S", "0.25")))
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
@@ -78,6 +81,7 @@ async def lifespan(app: FastAPI):
     # Chargement unique du modèle en VRAM
     app.state.engine = UpscaleEngine(MODEL_PATH, device="cuda", half=True)
     app.state.gpu_lock = threading.Lock()  # une seule inférence GPU à la fois
+    app.state.admission_sem = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
     app.state.telemetry = TelemetryRegistry()
     logger.info("Modèle chargé en VRAM", extra={"event": "model_loaded"})
     yield
@@ -107,55 +111,69 @@ def _run_inference(engine: UpscaleEngine, lock: threading.Lock, bgr):
 async def upscale(request: Request, file: UploadFile = File(...)):
     req_id = _resolve_request_id(request.headers.get("X-Request-ID"))
     telemetry: TelemetryRegistry = request.app.state.telemetry
+    sem: asyncio.Semaphore = request.app.state.admission_sem
 
-    # Lecture bornée : jamais plus de MAX_FILE_SIZE + 1 octets en mémoire
-    data = await file.read(MAX_FILE_SIZE + 1)
     try:
-        bgr = validate_image_upload(data)
-    except HTTPException as exc:
-        telemetry.record_status(exc.status_code)
-        raise
-
-    engine = request.app.state.engine
-    try:
-        result_rgb, elapsed_ms, peak_mb, ssim = await run_in_threadpool(
-            _run_inference, engine, request.app.state.gpu_lock, bgr
+        await asyncio.wait_for(sem.acquire(), timeout=ADMISSION_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        telemetry.record_overload_rejection()
+        logger.warning(
+            "Requete rejetee : file d'admission GPU saturee",
+            extra={"event": "admission_rejected", "request_id": req_id},
         )
-    except torch.cuda.OutOfMemoryError:
-        torch.cuda.empty_cache()
-        telemetry.record_oom()
-        logger.error("Dépassement mémoire VRAM lors de l'inférence", extra={"event": "gpu_oom", "request_id": req_id})
-        raise HTTPException(status_code=503, detail="VRAM insuffisante, réessayer plus tard.")
+        raise HTTPException(status_code=503, detail="Serveur saturé, réessayer plus tard.")
 
-    ok, png = cv2.imencode(".png", cv2.cvtColor(result_rgb, cv2.COLOR_RGB2BGR))
-    if not ok:
-        telemetry.record_status(500)
-        raise HTTPException(status_code=500, detail="Échec de l'encodage de la sortie.")
+    try:
+        # Lecture bornée : jamais plus de MAX_FILE_SIZE + 1 octets en mémoire
+        data = await file.read(MAX_FILE_SIZE + 1)
+        try:
+            bgr = validate_image_upload(data)
+        except HTTPException as exc:
+            telemetry.record_status(exc.status_code)
+            raise
 
-    telemetry.record_inference(elapsed_ms, peak_mb, ssim)
+        engine = request.app.state.engine
+        try:
+            result_rgb, elapsed_ms, peak_mb, ssim = await run_in_threadpool(
+                _run_inference, engine, request.app.state.gpu_lock, bgr
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            telemetry.record_oom()
+            logger.error("Dépassement mémoire VRAM lors de l'inférence", extra={"event": "gpu_oom", "request_id": req_id})
+            raise HTTPException(status_code=503, detail="VRAM insuffisante, réessayer plus tard.")
 
-    logger.info(
-        "Inférence terminée",
-        extra={
-            "event": "upscale_completed",
-            "request_id": req_id,
-            "input_shape": f"{bgr.shape[1]}x{bgr.shape[0]}",
-            "inference_ms": round(elapsed_ms, 1),
-            "vram_peak_mb": round(peak_mb, 1),
-            "ssim": ssim,
-        },
-    )
+        ok, png = cv2.imencode(".png", cv2.cvtColor(result_rgb, cv2.COLOR_RGB2BGR))
+        if not ok:
+            telemetry.record_status(500)
+            raise HTTPException(status_code=500, detail="Échec de l'encodage de la sortie.")
 
-    return Response(
-        content=png.tobytes(),
-        media_type="image/png",
-        headers={
-            "X-Request-ID": req_id,
-            "X-Inference-Time-Ms": f"{elapsed_ms:.1f}",
-            "X-VRAM-Usage-MB": f"{peak_mb:.1f}",
-            "X-SSIM-Score": f"{ssim:.2f}",
-        },
-    )
+        telemetry.record_inference(elapsed_ms, peak_mb, ssim)
+
+        logger.info(
+            "Inférence terminée",
+            extra={
+                "event": "upscale_completed",
+                "request_id": req_id,
+                "input_shape": f"{bgr.shape[1]}x{bgr.shape[0]}",
+                "inference_ms": round(elapsed_ms, 1),
+                "vram_peak_mb": round(peak_mb, 1),
+                "ssim": ssim,
+            },
+        )
+
+        return Response(
+            content=png.tobytes(),
+            media_type="image/png",
+            headers={
+                "X-Request-ID": req_id,
+                "X-Inference-Time-Ms": f"{elapsed_ms:.1f}",
+                "X-VRAM-Usage-MB": f"{peak_mb:.1f}",
+                "X-SSIM-Score": f"{ssim:.2f}",
+            },
+        )
+    finally:
+        sem.release()
 
 
 @app.get("/api/v1/health")
